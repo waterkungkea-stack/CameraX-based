@@ -390,8 +390,14 @@ class MainActivity : AppCompatActivity() {
             val scale = max(vh / size.height, vw / size.width)
             matrix.postScale(scale, scale, cx, cy)
             matrix.postRotate(90f * (rotation - 2), cx, cy)
-        } else if (rotation == Surface.ROTATION_180) {
-            matrix.postRotate(180f, cx, cy)
+        } else {
+            // Portrait: the preview arrives upright as (height x width). Keep its aspect
+            // ratio and crop to fill the view instead of stretching it.
+            val bw = size.height.toFloat()
+            val bh = size.width.toFloat()
+            val s = max(vw / bw, vh / bh)
+            matrix.postScale(s * bw / vw, s * bh / vh, cx, cy)
+            if (rotation == Surface.ROTATION_180) matrix.postRotate(180f, cx, cy)
         }
         runOnUiThread { tv.setTransform(matrix) }
     }
