@@ -3,6 +3,7 @@ package com.walter.ridecam
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ContentValues
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Matrix
@@ -14,7 +15,11 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.media.AudioManager
 import android.media.MediaRecorder
+import android.media.ToneGenerator
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -24,8 +29,12 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.MediaStore
 import android.util.Size
+import android.view.KeyEvent
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
@@ -144,17 +153,12 @@ class MainActivity : AppCompatActivity() {
         rgQuality.setOnCheckedChangeListener { _, _ -> onSettingsChanged() }
         cbAudio.setOnCheckedChangeListener { _, _ -> savePrefs() }
 
-        btnRecord.setOnClickListener {
-            when {
-                !hasPerm(Manifest.permission.CAMERA) -> requestPerms()
-                recording -> stopRecording()
-                else -> startRecording()
-            }
-        }
+        btnRecord.setOnClickListener { toggleRecording() }
     }
 
     override fun onResume() {
         super.onResume()
+        startHeadsetControl()
         if (!hasPerm(Manifest.permission.CAMERA)) {
             if (!askedPermissions) {
                 askedPermissions = true
@@ -169,6 +173,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         // Recording stops when the app leaves the screen (no background service in v1).
+        stopHeadsetControl()
         ui.removeCallbacks(timerTick)
         val wasRecording = recording
         recording = false
@@ -181,6 +186,117 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         camThread.quitSafely()
         super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------ record button + headset button
+
+    private var mediaSession: MediaSession? = null
+    private var lastToggleMs = 0L
+
+    private fun isHeadsetKey(code: Int) = when (code) {
+        KeyEvent.KEYCODE_HEADSETHOOK,        // the centre / "call" / "end call" button of most headsets
+        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+        KeyEvent.KEYCODE_MEDIA_PLAY,
+        KeyEvent.KEYCODE_MEDIA_PAUSE,
+        KeyEvent.KEYCODE_MEDIA_STOP,
+        KeyEvent.KEYCODE_ENDCALL -> true
+        else -> false
+    }
+
+    /** Same action as the on-screen Record/Stop button; also used by the headset button. */
+    private fun toggleRecording() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastToggleMs < 1000) return          // ignore double events / button bounce
+        if (!hasPerm(Manifest.permission.CAMERA)) {
+            requestPerms()
+            return
+        }
+        if (!btnRecord.isEnabled) return               // still starting or stopping
+        lastToggleMs = now
+        if (recording) {
+            stopRecording()
+        } else {
+            val ready = slots.isNotEmpty() && slots.all { it.device != null && it.previewSurface != null }
+            if (ready) beep(true)                      // short tone ends before the recorder starts
+            startRecording()
+        }
+    }
+
+    /** Lets the headset button reach the app even when another app played audio. */
+    @Suppress("DEPRECATION")
+    private fun startHeadsetControl() {
+        if (mediaSession != null) return
+        try {
+            val ms = MediaSession(this, "RideCamHeadset")
+            ms.setCallback(object : MediaSession.Callback() {
+                override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
+                    val ev: KeyEvent? = if (Build.VERSION.SDK_INT >= 33) {
+                        mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                    } else {
+                        mediaButtonIntent.getParcelableExtra<KeyEvent>(Intent.EXTRA_KEY_EVENT)
+                    }
+                    if (ev != null && isHeadsetKey(ev.keyCode)) {
+                        if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) {
+                            runOnUiThread { toggleRecording() }
+                        }
+                        return true
+                    }
+                    return super.onMediaButtonEvent(mediaButtonIntent)
+                }
+            })
+            ms.setPlaybackState(
+                PlaybackState.Builder()
+                    .setActions(
+                        PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
+                            PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP
+                    )
+                    .setState(PlaybackState.STATE_PLAYING, 0L, 1f)
+                    .build()
+            )
+            ms.isActive = true
+            mediaSession = ms
+        } catch (e: Exception) {
+            // the on-screen button and onKeyDown below still work
+        }
+    }
+
+    private fun stopHeadsetControl() {
+        quiet { mediaSession?.isActive = false }
+        quiet { mediaSession?.release() }
+        mediaSession = null
+    }
+
+    // Fallback: some phones deliver the headset button as a normal key event to the open screen.
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (isHeadsetKey(keyCode)) {
+            if (event.repeatCount == 0) toggleRecording()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (isHeadsetKey(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
+
+    /** Tells the rider the button worked without looking at the screen: vibration, plus a tone. */
+    @Suppress("DEPRECATION")
+    private fun beep(started: Boolean) {
+        quiet {
+            val vib: Vibrator = if (Build.VERSION.SDK_INT >= 31) {
+                (getSystemService(VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+            } else {
+                getSystemService(VIBRATOR_SERVICE) as Vibrator
+            }
+            val pattern = if (started) longArrayOf(0, 200) else longArrayOf(0, 120, 100, 120)
+            vib.vibrate(VibrationEffect.createWaveform(pattern, -1))
+        }
+        quiet {
+            val tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80)
+            tg.startTone(if (started) ToneGenerator.TONE_PROP_BEEP else ToneGenerator.TONE_PROP_ACK, 150)
+            ui.postDelayed({ quiet { tg.release() } }, 500)
+        }
     }
 
     // ------------------------------------------------------------------ setup / prefs
@@ -283,7 +399,7 @@ class MainActivity : AppCompatActivity() {
         slots = built
         tvSecondary.visibility = if (mode == Mode.DUAL) View.VISIBLE else View.GONE
         for (s in built) openSlot(s)
-        setStatus("Ready")
+        setStatus("Ready - headset button also records")
     }
 
     private fun buildSlots(mode: Mode): List<CamSlot>? {
@@ -554,6 +670,7 @@ class MainActivity : AppCompatActivity() {
                 btnRecord.isEnabled = true
                 refreshControls(true)
                 setStatus("Saved to Movies/RideCam")
+                beep(false)
             }
         }
     }
